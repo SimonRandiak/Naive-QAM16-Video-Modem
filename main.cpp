@@ -74,6 +74,21 @@ namespace Modem
         -1.168082527e-03f,
     });
 
+    std::vector<cf32> zadoff_chu_unique_word(std::size_t L, std::size_t q = 1)
+    {
+        std::vector<cf32> uw(L);
+        const double pi = std::acos(-1.0);
+
+        for (std::size_t n = 0; n < L; n++)
+        {
+            const std::size_t k = (q * n * n) % (2 * L);
+            const double phase = -pi * static_cast<double>(k) / static_cast<double>(L);
+            uw[n] = cf32(static_cast<float>(std::cos(phase)),
+                        static_cast<float>(std::sin(phase)));
+        }
+        return uw;
+    }
+
     // Group Delay as lpf_delay = (len(lpf_taps) - 1) // 2
 
 
@@ -312,6 +327,95 @@ namespace Modem
             }
 
     };
+
+    class UWCorrelator
+    {
+        public:
+            UWCorrelator()
+            {
+                _history.resize(_uw_length - 1);
+            }
+            void process(const std::vector<cf32> &input, std::vector<float> &output)
+            {
+                const std::size_t H = _history.size();
+
+                _working_buffer.clear();
+                _working_buffer.reserve(H + input.size());
+
+                // History
+                _working_buffer.insert(_working_buffer.end(), _history.begin(), _history.end());
+                // Input data
+                _working_buffer.insert(_working_buffer.end(), input.begin(), input.end());
+
+                output.clear();
+                output.reserve(H + input.size());
+
+                if (input.size() < _uw_length)
+                {
+                    return;
+                }
+
+                for (std::size_t n = 0; n < _working_buffer.size() - _uw_length + 1; n++)
+                {
+                    double e = E(_working_buffer, n);
+                    cf32 c = correlation(_working_buffer, n);
+                    output.push_back(e > 1e-12 ? std::norm(c) / (_uw_length * e) : 0.0f);
+                }
+
+                std::copy(_working_buffer.end() - H, _working_buffer.end(), _history.begin()); 
+            }
+
+            void reset()
+            {
+                std::fill(_history.begin(), _history.end(), cf32{0.0f, 0.0f});
+            }
+        private:
+
+            double E(const std::vector<cf32> &input, std::size_t m)
+            {
+                double energy = 0;
+
+                for (size_t n = 0; n < _uw_length; n++)
+                {
+                    energy += std::norm(input[m + n]);
+                }
+
+                return energy;
+            }
+
+            cf32 correlation(const std::vector<cf32> &input, std::size_t m)
+            {
+                cf32 c = 0;
+
+                for (size_t n = 0; n < _uw_length; n++)
+                {
+                    c += input[m + n] * std::conj(_uw[n]);
+                }
+
+                return c;
+            }
+
+            static constexpr std::size_t _uw_length = 16;
+            std::vector<cf32> _uw = zadoff_chu_unique_word(_uw_length, 1);
+            std::vector<cf32> _history{};
+            std::vector<cf32>  _working_buffer;
+
+    };
+
+    class SearchUW
+    {
+        public:
+            void process(const std::vector<cf32> &input, std::vector<cf32> &output)
+            {
+                for (std::size_t n = 0; n < input.size(); n++)
+                {
+                    return;
+                }
+            }
+        private:
+            float _threshold = 0.36;
+            float _k = 4;
+    }
 
     class QAM16Constellation
     {
