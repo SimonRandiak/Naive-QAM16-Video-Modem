@@ -328,6 +328,46 @@ namespace Modem
 
     };
 
+    template <typename T, std::size_t N>
+        requires std::is_trivially_copyable_v<T>
+    class RingBuffer
+    {
+        static_assert(std::has_single_bit(N));
+        public:
+            constexpr void push(const T& x) noexcept
+            {
+                uint64_t write_index = (_w & _mask); // Modulo but in binary see below
+                _buf[write_index] = x;
+                _buf[write_index + N] = x;
+                _w += 1;
+            }
+
+            [[nodiscard]] constexpr bool available(uint64_t n, std::size_t len) const noexcept
+            {
+                if (n + len > _w || n + N < _w)
+                {
+                    return false;
+                }
+
+                return true;
+            }
+
+            [[nodiscard]] constexpr std::span<const T> window(uint64_t n, std::size_t len) const noexcept
+            {
+                uint64_t offset = n & _mask;
+                return std::span<const T>(_buf).subspan(offset, len);
+            }
+
+            [[nodiscard]] constexpr uint64_t written() const noexcept
+            {
+                return _w;
+            }
+        private:
+            static constexpr uint64_t _mask = N - 1; // (n & _mask) is equal to n % N but only when power of 2
+            std::array<T, 2 * N> _buf{};
+            uint64_t _w = 0; // Global index
+    };
+
     class UWCorrelator
     {
         public:
@@ -350,12 +390,8 @@ namespace Modem
                 output.clear();
                 output.reserve(H + input.size());
 
-                if (input.size() < _uw_length)
-                {
-                    return;
-                }
 
-                for (std::size_t n = 0; n < _working_buffer.size() - _uw_length + 1; n++)
+                for (std::size_t n = 0; n + _uw_length < _working_buffer.size(); n++)
                 {
                     double e = E(_working_buffer, n);
                     cf32 c = correlation(_working_buffer, n);
@@ -395,6 +431,14 @@ namespace Modem
                 return c;
             }
 
+            double p(const std::vector<cf32> &input, std::size_t m)
+            {
+                double e = E(input, m);
+                cf32 c = correlation(input, m);
+                return e > 1e-12 ? std::norm(c) / (_uw_length * e) : 0.0f;    
+            }
+
+            static constexpr std::size_t _block_len = 128;
             static constexpr std::size_t _uw_length = 16;
             std::vector<cf32> _uw = zadoff_chu_unique_word(_uw_length, 1);
             std::vector<cf32> _history{};
@@ -402,20 +446,7 @@ namespace Modem
 
     };
 
-    class SearchUW
-    {
-        public:
-            void process(const std::vector<cf32> &input, std::vector<cf32> &output)
-            {
-                for (std::size_t n = 0; n < input.size(); n++)
-                {
-                    return;
-                }
-            }
-        private:
-            float _threshold = 0.36;
-            float _k = 4;
-    }
+
 
     class QAM16Constellation
     {
