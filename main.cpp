@@ -371,78 +371,84 @@ namespace Modem
     class UWCorrelator
     {
         public:
-            UWCorrelator()
+            void process(const std::vector<cf32> &input)
             {
-                _history.resize(_uw_length - 1);
-            }
-            void process(const std::vector<cf32> &input, std::vector<float> &output)
-            {
-                const std::size_t H = _history.size();
-
-                _working_buffer.clear();
-                _working_buffer.reserve(H + input.size());
-
-                // History
-                _working_buffer.insert(_working_buffer.end(), _history.begin(), _history.end());
-                // Input data
-                _working_buffer.insert(_working_buffer.end(), input.begin(), input.end());
-
-                output.clear();
-                output.reserve(H + input.size());
-
-
-                for (std::size_t n = 0; n + _uw_length < _working_buffer.size(); n++)
+                for (std::size_t n = 0; n < input.size(); n++)
                 {
-                    double e = E(_working_buffer, n);
-                    cf32 c = correlation(_working_buffer, n);
-                    output.push_back(e > 1e-12 ? std::norm(c) / (_uw_length * e) : 0.0f);
+                    _working_buffer.push(input[n]);
+                    uint64_t need = 127 + ((_k-1) * _block_length) + _uw_length;
+                    if (_working_buffer.available(_search_start_index, need))
+                    {
+                        std::vector<float> lambda;
+                        lambda.resize(128);
+                        for (std::size_t i = 0; i < 128; i++)
+                        {
+                            for (std::size_t j = 0; j < _k; j++)
+                            {
+                                auto data = _working_buffer.window(_search_start_index + i + _block_length * j, _uw_length);
+                                lambda[i] += p(data); 
+                            }
+                        }
+                        constexpr auto argmax = [](const auto& range) {
+                            auto it = std::ranges::max_element(range);
+                            return std::pair{std::ranges::distance(std::ranges::begin(range), it), *it};
+                                };
+                        auto [m, value] = argmax(lambda);
+
+                        if (value > _threshold)
+                        {
+                            float p = _search_start_index + m + (_k-1) * 128; // k-1 because it's the last seen block
+                        }
+                        else
+                        {
+                            _search_start_index += _k * 128;
+                        }
+                    }
+
                 }
-
-                std::copy(_working_buffer.end() - H, _working_buffer.end(), _history.begin()); 
-            }
-
-            void reset()
-            {
-                std::fill(_history.begin(), _history.end(), cf32{0.0f, 0.0f});
             }
         private:
 
-            double E(const std::vector<cf32> &input, std::size_t m)
+            double E(std::span<const cf32> input)
             {
                 double energy = 0;
 
                 for (size_t n = 0; n < _uw_length; n++)
                 {
-                    energy += std::norm(input[m + n]);
+                    energy += std::norm(input[n]);
                 }
 
                 return energy;
             }
 
-            cf32 correlation(const std::vector<cf32> &input, std::size_t m)
+            cf32 correlation(std::span<const cf32> input)
             {
                 cf32 c = 0;
 
                 for (size_t n = 0; n < _uw_length; n++)
                 {
-                    c += input[m + n] * std::conj(_uw[n]);
+                    c += input[n] * std::conj(_uw[n]);
                 }
 
                 return c;
             }
 
-            double p(const std::vector<cf32> &input, std::size_t m)
+            double p(std::span<const cf32> input)
             {
-                double e = E(input, m);
-                cf32 c = correlation(input, m);
+                double e = E(input);
+                cf32 c = correlation(input);
                 return e > 1e-12 ? std::norm(c) / (_uw_length * e) : 0.0f;    
             }
 
-            static constexpr std::size_t _block_len = 128;
+            RingBuffer<cf32, 1024> _working_buffer;
+            static constexpr std::size_t _block_length = 128;
             static constexpr std::size_t _uw_length = 16;
+            static constexpr std::size_t _data_length = _block_length - _uw_length;
+            static constexpr std::size_t _k = 4;
+            static constexpr double _threshold = 0.35;
+            static constexpr std::size_t _uw_search_block_length = _k * _block_length;
+            uint64_t _search_start_index = 0;
             std::vector<cf32> _uw = zadoff_chu_unique_word(_uw_length, 1);
-            std::vector<cf32> _history{};
-            std::vector<cf32>  _working_buffer;
 
     };
 
