@@ -368,7 +368,7 @@ namespace Modem
             uint64_t _w = 0; // Global index
     };
 
-    class UWCorrelator
+    class UwBlockSync
     {
         public:
             enum class State
