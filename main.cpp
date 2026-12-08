@@ -371,16 +371,25 @@ namespace Modem
     class UWCorrelator
     {
         public:
+            enum class State
+            {
+                SEARCH = 0,
+                TRACK = 1
+            };
+
             void process(const std::vector<cf32> &input)
             {
+                constexpr auto argmax = [](const auto& range) {
+                    auto it = std::ranges::max_element(range);
+                    return std::pair{std::ranges::distance(std::ranges::begin(range), it), *it};
+                        };
+                    std::array<float, 128> lambda;
                 for (std::size_t n = 0; n < input.size(); n++)
                 {
                     _working_buffer.push(input[n]);
-                    uint64_t need = 127 + ((_k-1) * _block_length) + _uw_length;
-                    if (_working_buffer.available(_search_start_index, need))
+                    if (_working_buffer.available(_search_start_index, _need) && _state == State::SEARCH)
                     {
-                        std::vector<float> lambda;
-                        lambda.resize(128);
+                        lambda.fill(0.0f);
                         for (std::size_t i = 0; i < 128; i++)
                         {
                             for (std::size_t j = 0; j < _k; j++)
@@ -389,20 +398,21 @@ namespace Modem
                                 lambda[i] += p(data); 
                             }
                         }
-                        constexpr auto argmax = [](const auto& range) {
-                            auto it = std::ranges::max_element(range);
-                            return std::pair{std::ranges::distance(std::ranges::begin(range), it), *it};
-                                };
                         auto [m, value] = argmax(lambda);
 
-                        if (value > _threshold)
+                        if (value > _k * _threshold) // becausee tresholds adds up
                         {
-                            float p = _search_start_index + m + (_k-1) * 128; // k-1 because it's the last seen block
+                            _p = _search_start_index + m + (_k-1) * 128; // k-1 because it's the last seen block
+                            _state = State::TRACK;
                         }
                         else
                         {
-                            _search_start_index += _k * 128;
+                            _search_start_index += _k * 128; // Move to new data
                         }
+                    }
+                    else if (_state == State::TRACK)
+                    {
+                        continue;
                     }
 
                 }
@@ -445,11 +455,13 @@ namespace Modem
             static constexpr std::size_t _uw_length = 16;
             static constexpr std::size_t _data_length = _block_length - _uw_length;
             static constexpr std::size_t _k = 4;
+            static constexpr std::uint64_t _need = 127 + ((_k-1) * _block_length) + _uw_length;
             static constexpr double _threshold = 0.35;
             static constexpr std::size_t _uw_search_block_length = _k * _block_length;
             uint64_t _search_start_index = 0;
+            uint64_t _p = 0;
             std::vector<cf32> _uw = zadoff_chu_unique_word(_uw_length, 1);
-
+            State _state = State::SEARCH;
     };
 
 
