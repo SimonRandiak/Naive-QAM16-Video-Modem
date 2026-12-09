@@ -412,7 +412,52 @@ namespace Modem
                     }
                     else if (_state == State::TRACK)
                     {
-                        continue;
+                        uint64_t p_k = _p + _block_length;
+
+                        if (_working_buffer.available(p_k - 1, _uw_length + 2))
+                        {
+                            auto data = _working_buffer.window(p_k - 1, _uw_length + 2);
+
+                            int best_delta = 0;
+                            double best_rho = -std::numeric_limits<double>::infinity();
+
+                            for (int delta : {-1, 0, 1})
+                            {
+                                auto current_data = data.subspan(delta + 1, _uw_length);
+
+                                double current_rho = p(current_data);
+
+                                if (current_rho > best_rho)
+                                {
+                                    best_rho = current_rho;
+                                    best_delta = delta;
+                                }
+                            }
+                            if (best_delta != 0 && best_rho > _threshold)
+                            {
+                                p_k += best_delta; // Gardner symbol slip
+                            }
+
+                            if (best_rho < _threshold)
+                            {
+                                _error_count += 1;
+                            }
+                            else
+                            {
+                                _error_count = 0;
+                            }
+
+                            if (_error_count > _error_T)
+                            {
+                                _error_count = 0;
+                                _state = State::SEARCH;
+                                _search_start_index = _working_buffer.written();
+                            }
+                            else
+                            {
+                                _p = p_k;
+                            }
+                        }
                     }
 
                 }
@@ -458,8 +503,10 @@ namespace Modem
             static constexpr std::uint64_t _need = 127 + ((_k-1) * _block_length) + _uw_length;
             static constexpr double _threshold = 0.35;
             static constexpr std::size_t _uw_search_block_length = _k * _block_length;
+            static constexpr uint64_t _error_T = 4;
             uint64_t _search_start_index = 0;
             uint64_t _p = 0;
+            uint64_t _error_count = 0;
             std::vector<cf32> _uw = zadoff_chu_unique_word(_uw_length, 1);
             State _state = State::SEARCH;
     };

@@ -1,3 +1,6 @@
+// UwBlockSync test harness: reads complex<float> IQ from stdin, feeds it in random chunks
+// and prints the SEARCH rho trace as "index,rho" plus events as "# lock/track/lost ...".
+// Lines marked // TEST are test hooks only, not part of the algorithm.
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -5,6 +8,7 @@
 #include <complex>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <span>
 #include <type_traits>
@@ -75,10 +79,10 @@ class UwBlockSync
             TRACK = 1
         };
 
-        std::vector<std::pair<uint64_t, double>> rho_trace;
-        double lock_value = 0.0;
-        State state() const { return _state; }
-        uint64_t position() const { return _p; }
+        // TEST: event log. kind: 'L' lock (p, Lambda), 'T' track (p, rho, delta, hit), 'X' lost (written)
+        struct Event { char kind; uint64_t p; double value; int delta; bool hit; };  // TEST
+        std::vector<Event> events;                                                   // TEST
+        std::vector<std::pair<uint64_t, double>> rho_trace;                          // TEST
 
         void process(const std::vector<cf32> &input)
         {
@@ -98,7 +102,7 @@ class UwBlockSync
                         for (std::size_t j = 0; j < _k; j++)
                         {
                             auto data = _working_buffer.window(_search_start_index + i + _block_length * j, _uw_length);
-                            double r = p(data);                                                       // TEST
+                            double r = p(data);
                             rho_trace.emplace_back(_search_start_index + i + _block_length * j, r);  // TEST
                             lambda[i] += r;
                         }
@@ -109,7 +113,7 @@ class UwBlockSync
                     {
                         _p = _search_start_index + m + (_k-1) * 128; // k-1 because it's the last seen block
                         _state = State::TRACK;
-                        lock_value = value;                                                         // TEST
+                        events.push_back({'L', _p, value, 0, true});  // TEST
                     }
                     else
                     {
@@ -118,7 +122,54 @@ class UwBlockSync
                 }
                 else if (_state == State::TRACK)
                 {
-                    continue;
+                    uint64_t p_k = _p + _block_length;
+
+                    if (_working_buffer.available(p_k - 1, _uw_length + 2))
+                    {
+                        auto data = _working_buffer.window(p_k - 1, _uw_length + 2);
+
+                        int best_delta = 0;
+                        double best_rho = -std::numeric_limits<double>::infinity();
+
+                        for (int delta : {-1, 0, 1})
+                        {
+                            auto current_data = data.subspan(delta + 1, _uw_length);
+
+                            double current_rho = p(current_data);
+
+                            if (current_rho > best_rho)
+                            {
+                                best_rho = current_rho;
+                                best_delta = delta;
+                            }
+                        }
+                        if (best_delta != 0 && best_rho > _threshold)
+                        {
+                            p_k += best_delta; // Gardner symbol slip
+                        }
+
+                        if (best_rho < _threshold)
+                        {
+                            _error_count += 1;
+                        }
+                        else
+                        {
+                            _error_count = 0;
+                        }
+                        events.push_back({'T', p_k, best_rho, best_delta, best_rho >= _threshold});  // TEST
+
+                        if (_error_count > _error_T)
+                        {
+                            _error_count = 0;
+                            _state = State::SEARCH;
+                            _search_start_index = _working_buffer.written();
+                            events.push_back({'X', _search_start_index, 0.0, 0, false});  // TEST
+                        }
+                        else
+                        {
+                            _p = p_k;
+                        }
+                    }
                 }
 
             }
@@ -164,8 +215,10 @@ class UwBlockSync
         static constexpr std::uint64_t _need = 127 + ((_k-1) * _block_length) + _uw_length;
         static constexpr double _threshold = 0.35;
         static constexpr std::size_t _uw_search_block_length = _k * _block_length;
+        static constexpr uint64_t _error_T = 4;
         uint64_t _search_start_index = 0;
         uint64_t _p = 0;
+        uint64_t _error_count = 0;
         std::vector<cf32> _uw = zadoff_chu_unique_word(_uw_length, 1);
         State _state = State::SEARCH;
 };
@@ -194,8 +247,13 @@ int main()
     {
         std::cout << idx << ',' << rho << '\n';
     }
-    if (sync.state() == UwBlockSync::State::TRACK)
+    for (const auto& e : sync.events)
     {
-        std::cout << "# lock " << sync.position() << ' ' << sync.lock_value << '\n';
+        switch (e.kind)
+        {
+            case 'L': std::cout << "# lock "  << e.p << ' ' << e.value << '\n'; break;
+            case 'T': std::cout << "# track " << e.p << ' ' << e.value << ' ' << e.delta << ' ' << e.hit << '\n'; break;
+            case 'X': std::cout << "# lost "  << e.p << '\n'; break;
+        }
     }
 }
