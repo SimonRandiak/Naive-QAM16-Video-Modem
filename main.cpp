@@ -382,7 +382,7 @@ namespace Modem
                 uint64_t p_k;
                 cf32 channel_estimation;
                 double rho;
-                uint64_t hit;
+                bool hit;
 
             };
 
@@ -457,6 +457,7 @@ namespace Modem
                                 meta_data.channel_estimation = correlation(channel_estimation_data) / 16.0f;
                                 meta_data.p_k = p_k;
                                 meta_data.rho = best_rho;
+                                meta_data.hit = true;
                             }
                             else
                             {
@@ -509,6 +510,7 @@ namespace Modem
             }
 
             RingBuffer<cf32, 1024> _working_buffer;
+            RingBuffer<MetaData, 64> _metadata_buffer;
             static constexpr std::size_t _block_length = 128;
             static constexpr std::size_t _uw_length = 16;
             static constexpr std::size_t _data_length = _block_length - _uw_length;
