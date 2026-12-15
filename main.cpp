@@ -377,13 +377,23 @@ namespace Modem
                 TRACK = 1
             };
 
+            struct MetaData
+            {
+                uint64_t p_k;
+                cf32 channel_estimation;
+                double rho;
+                uint64_t hit;
+
+            };
+
             void process(const std::vector<cf32> &input)
             {
                 constexpr auto argmax = [](const auto& range) {
                     auto it = std::ranges::max_element(range);
                     return std::pair{std::ranges::distance(std::ranges::begin(range), it), *it};
-                        };
-                    std::array<float, 128> lambda;
+                    };
+
+                std::array<float, 128> lambda;
                 for (std::size_t n = 0; n < input.size(); n++)
                 {
                     _working_buffer.push(input[n]);
@@ -433,31 +443,34 @@ namespace Modem
                                     best_delta = delta;
                                 }
                             }
-                            if (best_delta != 0 && best_rho > _threshold)
-                            {
-                                p_k += best_delta; // Gardner symbol slip
-                            }
 
-                            if (best_rho < _threshold)
+                            if (best_rho > _threshold)
+                            {
+                                _error_count = 0;
+                                if (best_delta != 0)
+                                {
+                                    p_k += best_delta;
+                                }
+
+                                MetaData meta_data;
+                                auto channel_estimation_data = _working_buffer.window(p_k, _uw_length);
+                                meta_data.channel_estimation = correlation(channel_estimation_data) / 16.0f;
+                                meta_data.p_k = p_k;
+                                meta_data.rho = best_rho;
+                            }
+                            else
                             {
                                 _error_count += 1;
+                                if (_error_count >= _error_T)
+                                {
+                                    _error_count = 0;
+                                    _state = State::SEARCH;
+                                    _search_start_index = _working_buffer.written();
+                                }
                             }
-                            else
-                            {
-                                _error_count = 0;
-                            }
-
-                            if (_error_count > _error_T)
-                            {
-                                _error_count = 0;
-                                _state = State::SEARCH;
-                                _search_start_index = _working_buffer.written();
-                            }
-                            else
-                            {
-                                _p = p_k;
-                            }
+                            _p = p_k;
                         }
+
                     }
 
                 }
