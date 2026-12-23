@@ -17,6 +17,7 @@
 
 namespace Modem
 {
+    static constexpr bool log_telemetry = true;
     using cf32 = std::complex<float>;
 
     static constexpr auto lpf_taps = std::to_array<float>({
@@ -96,7 +97,21 @@ namespace Modem
     class FrequencyEstimator
     {
         public:
-            enum class State
+            struct telemetry
+            {
+                uint64_t sample_index;
+                double   peak_to_mean;
+                float    frequency_offset;
+                uint32_t out_count;
+                uint8_t  signal;
+                uint8_t  state;
+                uint8_t  fft_done;
+                uint8_t  new_estimate_avaliable;
+            };
+
+            //static_assert(std::is_trivially_copyable_v<telemetry>);
+
+            enum class State : uint8_t
             {
                 FREQUENCY_ESTIMATION,
                 TRACKING_SIGNAL,
@@ -108,7 +123,10 @@ namespace Modem
             }
             void process(const std::vector<cf32> &input, std::vector<cf32> &output)
             {
-
+                if constexpr (Modem::log_telemetry)
+                {
+                    _telemetry.clear();
+                }
                 output.clear();
 
                 if (_state == State::FREQUENCY_ESTIMATION)
@@ -122,11 +140,33 @@ namespace Modem
                 }
 
                 _apply_offset(input, output);
+
+                if constexpr (Modem::log_telemetry)
+                {
+                    
+                    _telemetry.push_back({
+                        .sample_index           = _sample_index,
+                        .peak_to_mean           = _peak_to_mean,
+                        .frequency_offset       = _offset_hz,
+                        .out_count              = static_cast<uint32_t>(input.size()),
+                        .signal                 = static_cast<uint8_t>(_signal),
+                        .state                  = static_cast<uint8_t>(_state),
+                        .fft_done               = static_cast<uint8_t>(_fft_done),
+                        .new_estimate_avaliable = static_cast<uint8_t>(_new_estimate_available),
+                    });
+                }
+                _sample_index += input.size();
+                _fft_done = false;
             }
 
             bool signal_is_present()
             {
                 return _signal;
+            }
+
+            [[nodiscard]] std::span<const telemetry> get_telemetry() const noexcept
+            {
+                return _telemetry;
             }
 
             void reset()
@@ -153,6 +193,8 @@ namespace Modem
             }
             
         private:
+            std::vector<telemetry> _telemetry;
+            uint64_t _sample_index = 0;
             State _state = State::FREQUENCY_ESTIMATION;
             // Frequency resolution Fs/N
             std::vector<cf32> _working_buffer;
@@ -168,6 +210,7 @@ namespace Modem
             double _phase = 0;
             double _peak_to_mean = 0;
             bool _new_estimate_available = false;
+            bool _fft_done = false;
 
 
             void _estimate_frequency(const std::vector<cf32> &input)
@@ -176,6 +219,7 @@ namespace Modem
                 _working_buffer.insert(_working_buffer.end(), input.begin(), input.end());
                 if (_working_buffer.size() >= _acc_N)
                 {
+                    _fft_done = true;
                     // Do FFT here and estimate
                     // We have a lot of samples
                     // After that freeze Frequency Estimator
@@ -208,6 +252,7 @@ namespace Modem
                 _working_buffer.insert(_working_buffer.end(), input.begin(), input.end());
                 if (_working_buffer.size() >= _acc_N)
                 {
+                    _fft_done = true;
                     _working_buffer.resize(_round_to_power_to_2(_working_buffer));
                     _power4(_working_buffer, _working_buffer);
                     std::vector<cf32> spectrum;
@@ -798,6 +843,20 @@ namespace Modem
     class GardnerTED
     {
     public:
+
+        struct telemetry
+        {
+            uint64_t sample_index;
+            uint64_t symbol_index;
+            uint32_t out_count;
+            uint32_t clamp_hits;
+            float    mean_error;
+            float    integral;
+            float    v;
+            uint8_t  freeze;
+        };
+        static_assert(std::is_trivially_copyable_v<telemetry>);
+
         GardnerTED(float BnTs, float sps, float kD = 1.0f) : _sps(sps)
         {
             _coeffs.K_D = kD;
@@ -806,14 +865,34 @@ namespace Modem
             _t_prev = 0.0f;
         }
 
+        [[nodiscard]] std::span<const telemetry> get_telemetry() const noexcept
+        {
+            return _telemetry;
+        }
+
         void process(const std::vector<cf32> &input, std::vector<cf32> &output)
         {
+            if constexpr (Modem::log_telemetry)
+            {
+                _telemetry.clear();
+            }
             _working_buffer.insert(_working_buffer.end(), input.begin(), input.end());
             output.clear();
+            const uint64_t first_symbol = _symbol_index;
+            const uint64_t first_sample = _sample_index + static_cast<uint64_t>(_t);
+            double   sum_e  = 0.0;
+            uint32_t n_e    = 0;
+            double sum_i    = 0.0;
+            double sum_v_step = 0.0f; // Average of the step 
+            uint32_t n_v    = 0;
+            uint32_t n_i    = 0;
+            uint32_t clamps = 0;
+
             while (_t + 1.0f < static_cast<float>(_working_buffer.size()))
             {
                 const cf32 y = interp(_t);
                 output.push_back(y);
+                _symbol_index += 1;
                 const cf32 mid = interp(0.5f * (_t_prev + _t));
                 if (_freeze == true)
                 {
@@ -824,18 +903,55 @@ namespace Modem
                 }
                 float e = (y.real() - _prev_symbol.real()) * mid.real() + (y.imag() - _prev_symbol.imag()) * mid.imag();
 
-                _integral = std::clamp(_integral + _coeffs.K_I * e, -_vmax, _vmax);
-                _v = std::clamp(_coeffs.K_P * e + _integral, -_vmax, _vmax);
+                //_integral = std::clamp(_integral + _coeffs.K_I * e, -_vmax, _vmax);
+                float raw_integral = _integral + _coeffs.K_I * e;
+                _integral =  std::clamp(raw_integral, -_vmax, _vmax);
+
+
+                float raw_v = _coeffs.K_P * e + _integral;
+                _v = std::clamp(raw_v, -_vmax, _vmax);
+
+                if constexpr (Modem::log_telemetry)
+                {
+                    sum_e += e;
+                    sum_i += _integral;
+                    sum_v_step += 1.0 / (1.0 + _v);
+
+                    n_v += 1;
+                    n_e += 1;
+                    n_i += 1;
+
+                    if (std::abs(raw_integral) > _vmax || std::abs(raw_v) > _vmax)
+                    {
+                        ++clamps;
+                    }
+                }
 
                 _prev_symbol = y;
                 _t_prev = _t;
                 _t += _sps / (1.0f + _v);
+
             }
 
             const size_t drop = static_cast<size_t>(_t_prev);
+            _sample_index += drop;
             _working_buffer.erase(_working_buffer.begin(), _working_buffer.begin() + drop);
             _t -= static_cast<float>(drop);
             _t_prev -= static_cast<float>(drop);
+
+            if constexpr (Modem::log_telemetry)
+            {
+                _telemetry.push_back({
+                    .sample_index = first_sample,
+                    .symbol_index = first_symbol,
+                    .out_count    = static_cast<uint32_t>(output.size()),
+                    .clamp_hits   = clamps,
+                    .mean_error   = n_e ? static_cast<float>(sum_e / n_e) : 0.0f,
+                    .integral     = n_i ? static_cast<float>(sum_i / n_i) : _integral,
+                    .v            = n_v ? static_cast<float>(n_v / sum_v_step - 1.0) : _v,
+                    .freeze       = static_cast<uint8_t>(_freeze),
+                });
+            }
         }
 
         void setBnTs(float BnTs, float kD = 1.0f)
@@ -856,6 +972,7 @@ namespace Modem
 
         void reset()
         {
+            _sample_index += _working_buffer.size();
             _v = 0.0f;
             _integral = 0.0f;
             _prev_symbol = {0.0f, 0.0f};
@@ -871,6 +988,7 @@ namespace Modem
             return Modem::lerp(_working_buffer[i], _working_buffer[i + 1], t - static_cast<double>(i));
         }
 
+        std::vector<telemetry> _telemetry;
         PLLCoefficients _coeffs;
         float _sps;
         double _t, _t_prev;
@@ -878,6 +996,8 @@ namespace Modem
         cf32  _prev_symbol{0.0f, 0.0f};
         std::vector<cf32> _working_buffer;
         bool _freeze = false;
+        uint64_t _sample_index = 0;
+        uint64_t _symbol_index = 0;
     };
 
     class DDPLL
@@ -1827,60 +1947,38 @@ namespace Modem
     };
 }
 
-std::vector<Modem::cf32> read_iq_samples()
+std::vector<Modem::cf32> read_iq_samples(const std::string& path)
 {
-    std::ifstream iq_file;
-    iq_file.open("dump.iq", std::ios::in | std::ios::binary | std::ios::ate);
-    std::size_t n = iq_file.tellg() / sizeof(Modem::cf32);
+    std::ifstream iq_file(path, std::ios::in | std::ios::binary | std::ios::ate);
+    if (!iq_file)
+    {
+        std::cerr << "[ERROR] cannot open " << path << std::endl;
+        return {};
+    }
+ 
+    const std::size_t bytes = static_cast<std::size_t>(iq_file.tellg());
+    const std::size_t n = bytes / sizeof(Modem::cf32);
     iq_file.seekg(0);
+ 
     std::vector<Modem::cf32> buffer(n);
-
-    iq_file.read(reinterpret_cast<char*>(buffer.data()), n * sizeof(Modem::cf32));
-
+    iq_file.read(reinterpret_cast<char*>(buffer.data()),
+                 static_cast<std::streamsize>(n * sizeof(Modem::cf32)));
     return buffer;
-
 }
 
-
-inline bool write_iq_file(const std::string& path,
-                          const std::complex<float>* data,
-                          std::size_t count,
-                          bool append = false)
+bool write_iq_file(const std::string& path, std::span<const Modem::cf32> data, bool append = false)
 {
-    std::FILE* f = std::fopen(path.c_str(), append ? "ab" : "wb");
-    if (!f) {
-        std::perror(("write_iq_file: " + path).c_str());
+    const auto mode = std::ios::binary | (append ? std::ios::app : std::ios::trunc);
+    std::ofstream file(path, mode);
+    if (!file)
+    {
+        std::cerr << "[ERROR] cannot open " << path << std::endl;
         return false;
     }
  
-    // std::complex<float> ma podla standardu layout float[2] = {re, im},
-    // takze mozeme zapisat cely buffer naraz.
-    std::size_t written = std::fwrite(data, sizeof(std::complex<float>), count, f);
-    std::fclose(f);
- 
-    if (written != count) {
-        std::fprintf(stderr, "write_iq_file: zapisanych %zu z %zu vzoriek\n",
-                     written, count);
-        return false;
-    }
-    return true;
-}
- 
-inline bool write_iq_file(const std::string& path,
-                          const std::vector<std::complex<float>>& data,
-                          bool append = false)
-{
-    return write_iq_file(path, data.data(), data.size(), append);
-}
-
-
-void write_video(const std::vector<Modem::Packet>& packets, std::ostream& out)
-{
-    for (const auto& packet : packets) {
-        out.write(reinterpret_cast<const char*>(packet.data.data()),
-                  packet.data.size());
-        out.flush();
-    }
+    file.write(reinterpret_cast<const char*>(data.data()),
+               static_cast<std::streamsize>(data.size_bytes()));
+    return static_cast<bool>(file);
 }
 
 void write_video_to_stdout(const std::vector<Modem::Packet>& packets)
@@ -1895,24 +1993,27 @@ void write_video_to_stdout(const std::vector<Modem::Packet>& packets)
     std::cout.flush();
 }
 
-int main()
+template <typename T>
+void write_log(std::ofstream& f, std::span<const T> records)
 {
+    if (f && !records.empty())
+    {
+        f.write(reinterpret_cast<const char*>(records.data()), records.size_bytes());
+        f.flush();
+    }
+}
 
+int main(int argc, char** argv)
+{
+    const std::string log_dir = (argc > 1) ? argv[1] : "-";
+    const std::string iq_path = (argc > 2) ? argv[2] : "";
+ 
     static constexpr float sampling_frequency    = 2'400'000;
     static constexpr float pll_bn_ts_acquisition = 0.06f;
     static constexpr float pll_bn_ts_tracking    = 0.015f;
     static constexpr float agc_tracking_rate     = 1.15e-5f; // 36ms
     static constexpr float agc_acquisition_rate  = 6.94e-5f; // 6ms
-    zmq::context_t ctx;
-    zmq::socket_t sock(ctx, zmq::socket_type::sub);
-
-    sock.set(zmq::sockopt::rcvhwm, 16);
-    sock.set(zmq::sockopt::rcvbuf, 128 * 1024);
-    sock.set(zmq::sockopt::subscribe, "");
-
-    sock.connect("tcp://127.0.0.1:5555");
-    std::cerr << "[START] SUB src=zmq://127.0.0.1:5555  fs=2400000  rs=300000  sps=8" << std::endl;
-
+ 
     Modem::ModemStateMachine state_machine;
     Modem::FrequencyEstimator coarse_estimator(sampling_frequency);
     Modem::FIRFilter low_pass_filter(Modem::lpf_taps.data(), Modem::lpf_taps.size());
@@ -1924,7 +2025,7 @@ int main()
     Modem::BitSlicer slicer;
     Modem::FrameSynchronizer frame_synchronizer;
     Modem::ConstellationAnalyzer const_analyzer;
-
+ 
     std::vector<Modem::cf32> iq_data(4096*5);
     std::vector<Modem::cf32> coarse_frequency_data;
     std::vector<Modem::cf32> filtered_data;
@@ -1935,34 +2036,55 @@ int main()
     std::vector<Modem::cf32> phase_synchronized_data;
     std::vector<uint8_t> bits;
     std::vector<Modem::Packet> packets;
+ 
 
-
+    std::ofstream freq_log;
+    std::ofstream gardner_log;
+ 
+    if (log_dir != "-")
+    {
+        if constexpr (Modem::log_telemetry)
+        {
+            freq_log.open(log_dir + "/freq.bin", std::ios::binary);
+            gardner_log.open(log_dir + "/gardner.bin", std::ios::binary);
+            if (!freq_log || !gardner_log)
+            {
+                std::cerr << "[ERROR] cannot open log files in '" << log_dir
+                          << "' (does the directory exist?)" << std::endl;
+                return 1;
+            }
+            std::cerr << "[LOG] telemetry -> " << log_dir << std::endl;
+        }
+        else
+        {
+            std::cerr << "[WARN] log dir given, but Modem::log_telemetry = false -> nothing will be logged" << std::endl;
+        }
+    }
+ 
     auto apply_state_machine_commands = [&]()
     {
         Modem::ModemStateMachine::event events = state_machine.get_event();
         Modem::ModemStateMachine::task tasks = state_machine.get_task();
-
-        // events one-shot, executed once and then cleared
+ 
         if (events.reset_frequency_estimator)
         {
             coarse_estimator.reset();
         }
-
+ 
         if (events.reset_loops)
         {
             pll_loop.reset();
             dd_agc.reset();
             timing_loop.reset();
         }
-
+ 
         if (events.reset_mer)
         {
             const_analyzer.reset();
         }
-
+ 
         state_machine.clear_events();
-
-        // Levels valid for the whole state, safe to apply on every block
+ 
         if (tasks.freeze_agc)
         {
             agc.freeze();
@@ -1971,7 +2093,7 @@ int main()
         {
             agc.unfreeze();
         }
-
+ 
         if (tasks.freeze_dd_agc)
         {
             dd_agc.freeze();
@@ -1980,7 +2102,7 @@ int main()
         {
             dd_agc.unfreeze();
         }
-
+ 
         if (tasks.freeze_dd_pll)
         {
             pll_loop.freeze();
@@ -1989,7 +2111,7 @@ int main()
         {
             pll_loop.unfreeze();
         }
-
+ 
         if (tasks.freeze_gardner)
         {
             timing_loop.freeze();
@@ -1998,7 +2120,7 @@ int main()
         {
             timing_loop.unfreeze();
         }
-
+ 
         if (tasks.allow_update_agc_previous_gain)
         {
             agc.enable_storing_gain();
@@ -2007,7 +2129,7 @@ int main()
         {
             agc.disable_storing_gain();
         }
-
+ 
         if (tasks.narrow_loop)
         {
             pll_loop.setBnTs(pll_bn_ts_tracking);
@@ -2025,8 +2147,81 @@ int main()
             agc.set_rate(agc_tracking_rate);
         }
     };
+ 
+    auto process_message = [&](const Modem::cf32* samples, std::size_t n)
+    {
+        iq_data.assign(samples, samples + n);
+        low_pass_filter.process(iq_data, filtered_data);
+ 
+        coarse_estimator.process(filtered_data, coarse_frequency_data);
+        write_log(freq_log, coarse_estimator.get_telemetry());
+        state_machine.update_samples_in_sampling_frequency(n);
+ 
+        state_machine.update_peak_to_mean(coarse_estimator.peak_to_mean());
+        if (coarse_estimator.new_estimate() == true)
+        {
+            state_machine.update_frequency_estimate();
+        }
+        state_machine.update();
+        apply_state_machine_commands();
+ 
+        rrc_filter.process(coarse_frequency_data, matched_filtered_data);
+        agc.process(matched_filtered_data, agc_data);
+ 
+        timing_loop.process(agc_data, time_synchronized_data);
+        write_log(gardner_log, timing_loop.get_telemetry());
+        pll_loop.process(time_synchronized_data, phase_synchronized_data);
+        dd_agc.process(phase_synchronized_data, dd_agc_data);
+        const_analyzer.process(dd_agc_data);
+ 
+        if (const_analyzer.new_metrics() == true)
+        {
+            state_machine.update_mer(const_analyzer.mer_db());
+        }
+ 
+        state_machine.update();
+        apply_state_machine_commands();
+ 
+        slicer.process(dd_agc_data, bits);
+        frame_synchronizer.process(bits, packets);
+ 
+        //write_iq_file("symbols.iq", dd_agc_data);
+        write_video_to_stdout(packets);
+    };
+ 
+    if (!iq_path.empty())
+    {
+        const auto iq = read_iq_samples(iq_path);
+        if (iq.empty())
+        {
+            return 1;
+        }
+ 
+        std::cerr << "[START] FILE src=" << iq_path << "  samples=" << iq.size()
+                  << "  (" << static_cast<double>(iq.size()) / sampling_frequency << " s)" << std::endl;
+ 
+        constexpr std::size_t chunk = 4096;
+        for (std::size_t i = 0; i < iq.size(); i += chunk)
+        {
+            process_message(iq.data() + i, std::min(chunk, iq.size() - i));
+        }
+ 
+        std::cerr << "[END] packets_ok=" << frame_synchronizer.packets_ok()
+                  << "  crc_errors=" << frame_synchronizer.crc_errors() << std::endl;
+        return 0;
+    }
+ 
 
-
+    zmq::context_t ctx;
+    zmq::socket_t sock(ctx, zmq::socket_type::sub);
+ 
+    sock.set(zmq::sockopt::rcvhwm, 16);
+    sock.set(zmq::sockopt::rcvbuf, 128 * 1024);
+    sock.set(zmq::sockopt::subscribe, "");
+ 
+    sock.connect("tcp://127.0.0.1:5555");
+    std::cerr << "[START] SUB src=zmq://127.0.0.1:5555  fs=2400000  rs=300000  sps=8" << std::endl;
+ 
     while (true)
     {
         zmq::message_t msg;
@@ -2034,51 +2229,13 @@ int main()
         {
             continue;
         }
-
+ 
         const auto* samples = static_cast<const Modem::cf32*>(msg.data());
         const std::size_t n = msg.size() / sizeof(Modem::cf32);
         if (n == 0)
         {
             continue;
         }
-        iq_data.assign(samples, samples + n);
-        low_pass_filter.process(iq_data, filtered_data);
-
-        coarse_estimator.process(filtered_data, coarse_frequency_data);
-        state_machine.update_samples_in_sampling_frequency(n);
-
-        state_machine.update_peak_to_mean(coarse_estimator.peak_to_mean()); 
-        if (coarse_estimator.new_estimate() == true)
-        {
-            state_machine.update_frequency_estimate();
-        }
-        // Update frequency _peak_to_mean
-        state_machine.update();
-        apply_state_machine_commands();
-
-
-        rrc_filter.process(coarse_frequency_data, matched_filtered_data);
-        agc.process(matched_filtered_data, agc_data);
-
-        timing_loop.process(agc_data, time_synchronized_data);
-        pll_loop.process(time_synchronized_data, phase_synchronized_data);
-        dd_agc.process(phase_synchronized_data, dd_agc_data);
-        const_analyzer.process(dd_agc_data);
-
-        if (const_analyzer.new_metrics() == true)
-        {
-            state_machine.update_mer(const_analyzer.mer_db());
-        }
-
-        state_machine.update();
-        apply_state_machine_commands();
-
-
-        slicer.process(dd_agc_data, bits);
-        frame_synchronizer.process(bits, packets);
-
-        //write_iq_file("symbols.iq", dd_agc_data);
-        //write_video(packets, video);
-        write_video_to_stdout(packets);
+        process_message(samples, n);
     }
 }
